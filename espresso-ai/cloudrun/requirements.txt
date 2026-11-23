@@ -1,0 +1,6 @@
+fastapi>=0.115.12,<1
+pydantic>=2.10,<3
+httpx>=0.28,<1
+google-cloud-monitoring>=2.24,<3
+tzdata>=2025.2
+uvicorn>=0.34,<1
