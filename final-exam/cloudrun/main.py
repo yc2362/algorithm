@@ -1,11 +1,14 @@
-import hmac
+﻿import hmac
 import os
+import json
+from itertools import product
+from pathlib import Path
 from heapq import heappop, heappush
 from math import ceil, dist, inf
 from time import perf_counter
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from pydantic import BaseModel, StrictStr
+from pydantic import BaseModel, Field, StrictStr
 
 app = FastAPI(title="A* Navigation")
 
@@ -31,40 +34,37 @@ def health_check():
     return {"status": "healthy"}
 
 
-# 좌표는 가상 도시의 미터 단위 평면 좌표다. 지도와 그래프가 같은 ID를 사용한다.
-PLACES = {
-    "A": ("서원대", 90, 98), "B": ("시립도서관", 325, 82),
-    "C": ("미술관", 590, 105), "D": ("해솔역", 820, 82),
-    "E": ("서문시장", 115, 304), "F": ("시청", 328, 286),
-    "G": ("중앙공원", 555, 328), "H": ("버스터미널", 805, 295),
-    "I": ("체육관", 85, 520), "J": ("별빛광장", 300, 535),
-    "K": ("과학관", 608, 510), "L": ("호수병원", 812, 525),
-}
-STREETS = [
-    ("AB", "대학로", [(186, 98)]), ("BC", "북단교", [(402, 82), (515, 105)]),
-    ("CD", "역전로", [(720, 105)]), ("EF", "시장길", [(230, 304)]),
-    ("FG", "중앙교", [(385, 328)]), ("GH", "공원로", [(708, 328)]),
-    ("IJ", "체육로", [(170, 535)]), ("JK", "별빛교", [(390, 535), (515, 510)]),
-    ("KL", "호수로", [(720, 510)]), ("AE", "서원로", [(90, 205)]),
-    ("BF", "시청로", [(328, 173)]), ("CG", "문화로", [(555, 192)]),
-    ("DH", "해솔로", [(820, 202)]), ("EI", "서문로", [(115, 400)]),
-    ("FJ", "광장길", [(300, 386)]), ("GK", "과학로", [(608, 405)]),
-    ("HL", "호숫길", [(805, 412)]), ("BE", "책방길", [(240, 210)]),
-    ("HK", "새봄길", [(702, 380)]),
-]
+# OpenStreetMap의 경위도를 종로 일대의 미터 단위 평면 좌표로 한 번만 변환한다.
+def project(point):
+    lon, lat = point
+    return (round((lon - 126.974) * 88100 + 120, 1),
+            round((37.577 - lat) * 111200 + 128, 1))
 
 
 def make_network():
-    nodes = [{"id": key, "name": name, "x": x, "y": y}
-             for key, (name, x, y) in PLACES.items()]
-    roads = []
-    for key, name, bends in STREETS:
-        a, b = key
-        points = [PLACES[a][1:], *bends, PLACES[b][1:]]
-        length = ceil(sum(dist(u, v) for u, v in zip(points, points[1:])))
-        roads.append({"id": key, "name": name, "a": a, "b": b,
-                      "distance": length, "points": points})
-    return {"network_version": "haesol-1", "nodes": nodes, "roads": roads}
+    source = Path(__file__).with_name("seoul.geojson")
+    features = json.loads(source.read_text(encoding="utf-8"))["features"]
+    nodes, roads, layers = [], [], {}
+    for feature in features:
+        props = feature["properties"]
+        geometry = feature["geometry"]
+        coords = geometry["coordinates"]
+        if geometry["type"] == "Point":
+            x, y = project(coords)
+            nodes.append({"id": props["id"], "name": props["name"], "x": x, "y": y})
+        elif geometry["type"] == "LineString":
+            points = list(map(project, coords))
+            length = ceil(sum(dist(u, v) for u, v in zip(points, points[1:])))
+            a, b = props["id"]
+            roads.append({**props, "a": a, "b": b, "distance": length, "points": points})
+        else:
+            # 건물 외곽선, 공원, 하천, 주변 도로도 탐색 구간과 동일한 투영을 쓴다.
+            layer = props["layer"]
+            layers[layer] = "".join(
+                "M" + " ".join(f"{round(x)},{round(y)}" for x, y in map(project, line))
+                for line in coords
+            )
+    return {"network_version": "jongno-1", "nodes": nodes, "roads": roads, "layers": layers}
 
 
 def build_graph(network):
@@ -74,7 +74,8 @@ def build_graph(network):
     for road in network["roads"]:
         a, b, length = road["a"], road["b"], road["distance"]
         if (a not in coords or b not in coords or road["id"] in ids
-                or length <= 0 or length < dist(coords[a], coords[b])):
+                or length <= 0 or length < dist(coords[a], coords[b])
+                or road["points"][0] != coords[a] or road["points"][-1] != coords[b]):
             raise ValueError("Invalid road")
         ids.add(road["id"])
         graph[a].append((b, length, road["id"]))
@@ -86,7 +87,7 @@ NETWORK = make_network()
 COORDS, GRAPH = build_graph(NETWORK)
 
 
-def astar(coords, graph, start, goal):
+def astar(coords, graph, start, goal, blocked=frozenset(), trace=True):
     started = perf_counter()
     h = {v: dist(point, coords[goal]) for v, point in coords.items()}
     g = {start: 0}
@@ -103,6 +104,8 @@ def astar(coords, graph, start, goal):
 
     # 각 단계는 독립된 스냅샷으로 저장해 역재생 시에도 비용과 부모가 일치한다.
     def record(current, before, checks):
+        if not trace:
+            return
         rows = {v: {"g": g.get(v), "h": h[v], "parent": parent.get(v),
                     "f": g[v] + h[v] if v in g else None} for v in coords}
         steps.append({"current": current, "before": before, "open": ranking(),
@@ -113,7 +116,7 @@ def astar(coords, graph, start, goal):
         _, _, current, cost = heappop(heap)
         if current in done or cost != g[current]:
             continue
-        before = ranking()
+        before = ranking() if trace else []
         waiting.remove(current)
         done.add(current)
         closed.append(current)
@@ -123,6 +126,8 @@ def astar(coords, graph, start, goal):
             record(current, before, checks)
             break
         for neighbor, length, road in graph[current]:
+            if road in blocked:
+                continue
             candidate = cost + length
             improved = candidate < g.get(neighbor, inf)
             checks.append({"node": neighbor, "road": road, "old": g.get(neighbor),
@@ -149,10 +154,47 @@ def astar(coords, graph, start, goal):
             "elapsed_ms": round((perf_counter() - started) * 1000, 4), "steps": steps}
 
 
+ROAD_IDS = {road["id"] for road in NETWORK["roads"]}
+
+
+def search_routes(start, goal, blocked):
+    # 앞선 경로마다 한 구간씩 제외해 우회로를 찾고 중복되는 경로를 제거한다.
+    def run(exclusions, record=True):
+        route = astar(COORDS, GRAPH, start, goal, blocked | exclusions, record)
+        route["excluded"] = sorted(exclusions)
+        return route
+
+    best = run(set())
+    others = []
+    routes = [best]
+    if best["road_ids"]:
+        for _ in range(2):
+            candidates = {}
+            for edges in product(*(item["road_ids"] for item in routes)):
+                exclusions = set(edges)
+                trial = run(exclusions, False)
+                if trial["found"]:
+                    key = tuple(trial["road_ids"])
+                    candidates[key] = trial
+            if not candidates:
+                break
+
+            # 비슷한 길이일 때 앞선 경로와 공통 구간이 적은 길을 우선한다.
+            def score(item):
+                shared = max(len(set(item["road_ids"]) & set(r["road_ids"])) for r in routes)
+                return (item["total_distance_m"] + shared * 90, item["total_distance_m"])
+
+            choice = min(candidates.values(), key=score)
+            routes.append(run(set(choice["excluded"])))
+        others = sorted(routes[1:], key=lambda r: r["total_distance_m"])
+    return {**best, "alternatives": others}
+
+
 class Search(BaseModel):
     network_version: StrictStr
     start_id: StrictStr
     goal_id: StrictStr
+    blocked: set[StrictStr] = Field(default_factory=set)
 
 
 @app.get("/network", dependencies=[Depends(require_key)])
@@ -166,7 +208,9 @@ def route(query: Search):
         raise HTTPException(409, "Network changed")
     if query.start_id not in GRAPH or query.goal_id not in GRAPH:
         raise HTTPException(422, "Unknown place")
-    return astar(COORDS, GRAPH, query.start_id, query.goal_id)
+    if not query.blocked <= ROAD_IDS:
+        raise HTTPException(422, "Unknown road")
+    return search_routes(query.start_id, query.goal_id, query.blocked)
 
 
 if __name__ == "__main__":
