@@ -1,0 +1,6 @@
+.env
+.env.*
+*.json
+.clasprc.json
+__pycache__/
+*.py[cod]
