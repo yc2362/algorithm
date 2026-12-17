@@ -1,7 +1,6 @@
 ﻿import hmac
 import os
 import json
-from itertools import product
 from pathlib import Path
 from heapq import heappop, heappush
 from math import ceil, dist, inf
@@ -64,7 +63,7 @@ def make_network():
                 "M" + " ".join(f"{round(x)},{round(y)}" for x, y in map(project, line))
                 for line in coords
             )
-    return {"network_version": "jongno-1", "nodes": nodes, "roads": roads, "layers": layers}
+    return {"network_version": "jongno-2", "nodes": nodes, "roads": roads, "layers": layers}
 
 
 def build_graph(network):
@@ -87,7 +86,7 @@ NETWORK = make_network()
 COORDS, GRAPH = build_graph(NETWORK)
 
 
-def astar(coords, graph, start, goal, blocked=frozenset(), trace=True):
+def astar(coords, graph, start, goal, blocked=frozenset()):
     started = perf_counter()
     h = {v: dist(point, coords[goal]) for v, point in coords.items()}
     g = {start: 0}
@@ -104,8 +103,6 @@ def astar(coords, graph, start, goal, blocked=frozenset(), trace=True):
 
     # 각 단계는 독립된 스냅샷으로 저장해 역재생 시에도 비용과 부모가 일치한다.
     def record(current, before, checks):
-        if not trace:
-            return
         rows = {v: {"g": g.get(v), "h": h[v], "parent": parent.get(v),
                     "f": g[v] + h[v] if v in g else None} for v in coords}
         steps.append({"current": current, "before": before, "open": ranking(),
@@ -116,7 +113,7 @@ def astar(coords, graph, start, goal, blocked=frozenset(), trace=True):
         _, _, current, cost = heappop(heap)
         if current in done or cost != g[current]:
             continue
-        before = ranking() if trace else []
+        before = ranking()
         waiting.remove(current)
         done.add(current)
         closed.append(current)
@@ -157,39 +154,6 @@ def astar(coords, graph, start, goal, blocked=frozenset(), trace=True):
 ROAD_IDS = {road["id"] for road in NETWORK["roads"]}
 
 
-def search_routes(start, goal, blocked):
-    # 앞선 경로마다 한 구간씩 제외해 우회로를 찾고 중복되는 경로를 제거한다.
-    def run(exclusions, record=True):
-        route = astar(COORDS, GRAPH, start, goal, blocked | exclusions, record)
-        route["excluded"] = sorted(exclusions)
-        return route
-
-    best = run(set())
-    others = []
-    routes = [best]
-    if best["road_ids"]:
-        for _ in range(2):
-            candidates = {}
-            for edges in product(*(item["road_ids"] for item in routes)):
-                exclusions = set(edges)
-                trial = run(exclusions, False)
-                if trial["found"]:
-                    key = tuple(trial["road_ids"])
-                    candidates[key] = trial
-            if not candidates:
-                break
-
-            # 비슷한 길이일 때 앞선 경로와 공통 구간이 적은 길을 우선한다.
-            def score(item):
-                shared = max(len(set(item["road_ids"]) & set(r["road_ids"])) for r in routes)
-                return (item["total_distance_m"] + shared * 90, item["total_distance_m"])
-
-            choice = min(candidates.values(), key=score)
-            routes.append(run(set(choice["excluded"])))
-        others = sorted(routes[1:], key=lambda r: r["total_distance_m"])
-    return {**best, "alternatives": others}
-
-
 class Search(BaseModel):
     network_version: StrictStr
     start_id: StrictStr
@@ -210,7 +174,7 @@ def route(query: Search):
         raise HTTPException(422, "Unknown place")
     if not query.blocked <= ROAD_IDS:
         raise HTTPException(422, "Unknown road")
-    return search_routes(query.start_id, query.goal_id, query.blocked)
+    return astar(COORDS, GRAPH, query.start_id, query.goal_id, query.blocked)
 
 
 if __name__ == "__main__":
